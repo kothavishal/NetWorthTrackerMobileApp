@@ -1,17 +1,13 @@
-//
-//  NetWorthTrackerApp.swift
-//  NetWorthTracker
-//
-//  Created by Kotha, Vishal on 4/19/26.
-//
-
 import SwiftUI
+import SwiftData
 
 @main
 struct NetWorthTrackerApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .modelContainer(for: [Account.self, BalanceSnapshot.self])
     }
 }
