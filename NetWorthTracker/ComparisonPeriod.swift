@@ -8,17 +8,45 @@ enum ComparisonPeriod: String, CaseIterable {
     case lastQuarter = "Last Quarter"
     case ytd = "YTD"
     case lastYear = "Last Year"
+    case customDate = "Custom Date"
+
+    var shortLabel: String {
+        switch self {
+        case .previousEntry: return "Prev"
+        case .initialValue:  return "Init"
+        case .principal:     return "Cost"
+        case .lastMonth:     return "1M"
+        case .lastQuarter:   return "3M"
+        case .ytd:           return "YTD"
+        case .lastYear:      return "1Y"
+        case .customDate:    return "Custom"
+        }
+    }
+
+    /// Whether this comparison period is available for free users
+    var isFree: Bool {
+        switch self {
+        case .previousEntry, .initialValue, .principal:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static var freeComparisonCases: [ComparisonPeriod] {
+        [.previousEntry, .initialValue, .principal]
+    }
 
     static var accountComparisonCases: [ComparisonPeriod] {
-        [.previousEntry, .initialValue, .principal, .lastMonth, .lastQuarter, .ytd, .lastYear]
+        [.previousEntry, .initialValue, .principal, .lastMonth, .lastQuarter, .ytd, .lastYear, .customDate]
     }
 
     static var dashboardComparisonCases: [ComparisonPeriod] {
-        [.previousEntry, .initialValue, .lastMonth, .lastQuarter, .ytd, .lastYear]
+        [.previousEntry, .initialValue, .principal, .lastMonth, .lastQuarter, .ytd, .lastYear, .customDate]
     }
 
     /// Find the reference value to compare against from a list of snapshots
-    func referenceBalance(for snapshot: BalanceSnapshot, in snapshots: [BalanceSnapshot]) -> Double? {
+    func referenceBalance(for snapshot: BalanceSnapshot, in snapshots: [BalanceSnapshot], customDate: Date? = nil) -> Double? {
         let sorted = snapshots.sorted { $0.date < $1.date }
         guard let idx = sorted.firstIndex(where: { $0.id == snapshot.id }) else { return nil }
 
@@ -49,6 +77,10 @@ enum ComparisonPeriod: String, CaseIterable {
         case .lastYear:
             let refDate = Calendar.current.date(byAdding: .year, value: -1, to: snapshot.date)!
             return sorted.last(where: { $0.date <= refDate })?.balance
+
+        case .customDate:
+            guard let customDate else { return nil }
+            return sorted.last(where: { $0.date <= customDate })?.balance
         }
     }
 
@@ -56,7 +88,6 @@ enum ComparisonPeriod: String, CaseIterable {
     func changeLabel(current: Double, reference: Double, isLiability: Bool) -> (label: String, positive: Bool) {
         let diff = current - reference
         let pct = reference != 0 ? (diff / reference) * 100 : 0
-        // For liabilities, decrease = positive
         let isPositive = isLiability ? diff <= 0 : diff >= 0
         let displayDiff = isLiability ? -diff : diff
         let sign = displayDiff >= 0 ? "+" : ""

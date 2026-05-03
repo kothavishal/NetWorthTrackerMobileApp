@@ -22,9 +22,19 @@ struct AccountRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(account.name)
                     .font(.body)
-                Text(account.category.rawValue)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text(account.category.rawValue)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !account.owner.isEmpty {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(account.ownerDisplay)
+                            .font(.caption)
+                            .foregroundStyle(account.isJoint ? .indigo : .secondary)
+                    }
+                }
                 if let changeSummary {
                     Text(changeSummary.label)
                         .font(.caption)
@@ -59,7 +69,11 @@ struct AccountMiniTrendView: View {
     }
 
     private var trendColor: Color {
-        account.category.isAsset ? .indigo : .red
+        guard trendPoints.count >= 2 else { return .green }
+        let first = trendPoints.first!.value
+        let last = trendPoints.last!.value
+        // value is already negated for liabilities, so upward = positive for both
+        return last >= first ? .green : .red
     }
 
     private var minValue: Double {
