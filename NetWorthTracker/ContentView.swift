@@ -35,6 +35,11 @@ struct ContentView: View {
                             Label("Breakdown", systemImage: "chart.bar.fill")
                         }
 
+                        EquityTrendView()
+                            .tabItem {
+                                Label("Equity", systemImage: "house.fill")
+                            }
+
                         IncomeView()
                         .tabItem {
                             Label("Income", systemImage: "dollarsign.circle.fill")

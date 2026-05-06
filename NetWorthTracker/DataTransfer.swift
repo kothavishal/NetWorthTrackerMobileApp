@@ -52,7 +52,7 @@ enum AccountsCSVCodec {
         "account_name",
         "owner",
         "category",
-        "principal",
+        "down_payment",
         "snapshot_date",
         "balance",
         "linked_liabilities",
@@ -61,7 +61,9 @@ enum AccountsCSVCodec {
         "extra_principal",
         "property_tax",
         "bought",
-        "sold"
+        "sold",
+        "property_subtype",
+        "other_costs"
     ]
 
     static let legacyHeaders = [
@@ -120,11 +122,17 @@ enum AccountsCSVCodec {
             }.map { "\($0.name)|\($0.category.rawValue)" }.joined(separator: ";")
 
             for snapshot in account.sortedSnapshots {
+                let subtypeCell = account.category == .property ? account.resolvedPropertySubtype.rawValue : ""
+                // Only emit a down-payment value for categories that use it.
+                // Investment accounts, cash, liabilities → empty cell.
+                let downPaymentCell = account.category.showsPrincipalField
+                    ? String(account.principal)
+                    : ""
                 rows.append([
                     account.name,
                     account.owner,
                     account.category.rawValue,
-                    String(account.principal),
+                    downPaymentCell,
                     isoDateString(snapshot.date),
                     String(snapshot.balance),
                     linkedNames,
@@ -133,7 +141,9 @@ enum AccountsCSVCodec {
                     String(snapshot.extraPrincipal),
                     String(snapshot.propertyTax),
                     String(snapshot.bought),
-                    String(snapshot.sold)
+                    String(snapshot.sold),
+                    subtypeCell,
+                    String(snapshot.otherCosts)
                 ].map(escape).joined(separator: ","))
             }
         }
@@ -307,6 +317,7 @@ enum AccountsCSVCodec {
         var payment: Double = 0
         var extraPrincipal: Double = 0
         var propertyTax: Double = 0
+        var otherCosts: Double = 0
         var bought: Double = 0
         var sold: Double = 0
 
@@ -319,7 +330,7 @@ enum AccountsCSVCodec {
             balanceText = row[5].trimmingCharacters(in: .whitespacesAndNewlines)
             linkedText = row.count > 6 ? row[6].trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
-            // Flow fields (columns 7-12) are present in the new format
+            // Flow fields at columns 7-12, property_subtype at 13, other_costs at 14
             func parseCol(_ idx: Int) -> Double {
                 guard row.count > idx else { return 0 }
                 return Double(row[idx].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
@@ -330,6 +341,7 @@ enum AccountsCSVCodec {
             propertyTax = parseCol(10)
             bought = parseCol(11)
             sold = parseCol(12)
+            otherCosts = parseCol(14)
         } else {
             name = row[0].trimmingCharacters(in: .whitespacesAndNewlines)
             owner = ""
@@ -342,18 +354,41 @@ enum AccountsCSVCodec {
 
         guard !name.isEmpty,
               let category = AccountCategory(rawValue: categoryRaw),
-              let principal = Double(principalText),
               let finalDate = parseDate(dateText),
               let balance = Double(balanceText) else {
             return false
         }
+
+        // Principal is required only for categories that use it (assets).
+        // Liabilities like mortgage / loan / HELOC may have empty or ignored principal.
+        let storedPrincipal: Double
+        if category.showsPrincipalField {
+            guard let principalParsed = Double(principalText) else { return false }
+            storedPrincipal = principalParsed
+        } else {
+            storedPrincipal = 0
+        }
+
+        let propertySubtypeRaw: String = {
+            guard category == .property else { return "" }
+            let raw = row.count > 13 ? row[13].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return PropertySubtype(rawValue: raw)?.rawValue ?? PropertySubtype.primary.rawValue
+        }()
 
         var existingAccounts = (try? modelContext.fetch(FetchDescriptor<Account>())) ?? []
 
         let account = existingAccounts.first(where: {
             $0.name == name && $0.category == category
         }) ?? {
-            let newAccount = Account(name: name, balance: balance, category: category, principal: principal, owner: owner, date: finalDate)
+            let newAccount = Account(
+                name: name,
+                balance: balance,
+                category: category,
+                principal: storedPrincipal,
+                owner: owner,
+                date: finalDate,
+                propertySubtypeRaw: propertySubtypeRaw
+            )
             modelContext.insert(newAccount)
             existingAccounts.append(newAccount)
             return newAccount
@@ -362,7 +397,8 @@ enum AccountsCSVCodec {
         account.name = name
         account.owner = owner
         account.category = category
-        account.principal = principal
+        account.principal = storedPrincipal
+        account.propertySubtypeRaw = propertySubtypeRaw
 
         if let existingSnapshot = account.sortedSnapshots.first(where: {
             Calendar.current.isDate($0.date, inSameDayAs: finalDate)
@@ -373,6 +409,7 @@ enum AccountsCSVCodec {
             existingSnapshot.payment = payment
             existingSnapshot.extraPrincipal = extraPrincipal
             existingSnapshot.propertyTax = propertyTax
+            existingSnapshot.otherCosts = otherCosts
             existingSnapshot.bought = bought
             existingSnapshot.sold = sold
         } else {
@@ -383,6 +420,7 @@ enum AccountsCSVCodec {
                 payment: payment,
                 extraPrincipal: extraPrincipal,
                 propertyTax: propertyTax,
+                otherCosts: otherCosts,
                 bought: bought,
                 sold: sold
             )

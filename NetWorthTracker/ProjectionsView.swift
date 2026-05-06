@@ -254,20 +254,10 @@ struct ProjectionsView: View {
         guard !isLoaded else { return }
 
         // Compute net worth history
-        let allDates = Set(accounts.flatMap { $0.snapshots.map { Calendar.current.startOfDay(for: $0.date) } }).sorted()
-        let accountData = accounts.map { (account: $0, sorted: $0.sortedSnapshots, isAsset: $0.category.isAsset) }
-
-        cachedHistory = allDates.map { date in
-            let nw = accountData.reduce(0.0) { total, entry in
-                var lastBalance = 0.0
-                for s in entry.sorted {
-                    if Calendar.current.startOfDay(for: s.date) <= date { lastBalance = s.balance }
-                    else { break }
-                }
-                return total + (entry.isAsset ? lastBalance : -lastBalance)
-            }
-            return (date: date, netWorth: nw)
-        }
+        let series = accounts.map { SnapshotTimeline.sortedPoints(from: $0.snapshots) }
+        let weights = accounts.map { $0.category.isAsset ? 1.0 : -1.0 }
+        cachedHistory = SnapshotTimeline.aggregateHistory(series: series, weights: weights)
+            .map { (date: $0.date, netWorth: $0.total) }
 
         recomputeGrowth()
         isLoaded = true

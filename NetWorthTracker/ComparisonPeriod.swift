@@ -45,42 +45,47 @@ enum ComparisonPeriod: String, CaseIterable {
         [.previousEntry, .initialValue, .principal, .lastMonth, .lastQuarter, .ytd, .lastYear, .customDate]
     }
 
+    /// Net-worth–level comparison options. Principal isn't a meaningful
+    /// reference for aggregate net worth, so it's excluded.
+    static var netWorthComparisonCases: [ComparisonPeriod] {
+        [.previousEntry, .initialValue, .lastMonth, .lastQuarter, .ytd, .lastYear, .customDate]
+    }
+
     /// Find the reference value to compare against from a list of snapshots
     func referenceBalance(for snapshot: BalanceSnapshot, in snapshots: [BalanceSnapshot], customDate: Date? = nil) -> Double? {
-        let sorted = snapshots.sorted { $0.date < $1.date }
-        guard let idx = sorted.firstIndex(where: { $0.id == snapshot.id }) else { return nil }
+        guard let idx = snapshots.firstIndex(where: { $0.id == snapshot.id }) else { return nil }
 
         switch self {
         case .previousEntry:
             guard idx > 0 else { return nil }
-            return sorted[idx - 1].balance
+            return snapshots[idx - 1].balance
 
         case .initialValue:
             guard idx > 0 else { return nil }
-            return sorted.first!.balance
+            return snapshots.first!.balance
 
         case .principal:
             return nil
 
         case .lastMonth:
             let refDate = Calendar.current.date(byAdding: .month, value: -1, to: snapshot.date)!
-            return sorted.last(where: { $0.date <= refDate })?.balance
+            return snapshots.last(where: { $0.date <= refDate })?.balance
 
         case .lastQuarter:
             let refDate = Calendar.current.date(byAdding: .month, value: -3, to: snapshot.date)!
-            return sorted.last(where: { $0.date <= refDate })?.balance
+            return snapshots.last(where: { $0.date <= refDate })?.balance
 
         case .ytd:
             let startOfYear = Calendar.current.date(from: Calendar.current.dateComponents([.year], from: snapshot.date))!
-            return sorted.last(where: { $0.date <= startOfYear })?.balance
+            return snapshots.last(where: { $0.date <= startOfYear })?.balance
 
         case .lastYear:
             let refDate = Calendar.current.date(byAdding: .year, value: -1, to: snapshot.date)!
-            return sorted.last(where: { $0.date <= refDate })?.balance
+            return snapshots.last(where: { $0.date <= refDate })?.balance
 
         case .customDate:
             guard let customDate else { return nil }
-            return sorted.last(where: { $0.date <= customDate })?.balance
+            return snapshots.last(where: { $0.date <= customDate })?.balance
         }
     }
 

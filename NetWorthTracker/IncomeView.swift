@@ -306,11 +306,15 @@ struct IncomeView: View {
             .sheet(item: $otherIncomeToEdit) { inc in OtherIncomeFormView(income: inc) }
             .alert("Delete W-2?", isPresented: w2DeletePresented, presenting: w2ToDelete) { record in
                 Button("Delete", role: .destructive) {
+                    // Capture year + the record's ID BEFORE deleting so we can
+                    // exclude it from the tax-return recalc (the @Query re-fetch
+                    // isn't synchronous with this handler)
                     let year = record.year
+                    let deletedID = record.id
                     modelContext.delete(record)
                     w2ToDelete = nil
                     // Update the TaxReturn to reflect removed W-2
-                    updateTaxReturnAfterW2Change(year: year)
+                    updateTaxReturnAfterW2Change(year: year, excludingID: deletedID)
                 }
                 Button("Cancel", role: .cancel) { w2ToDelete = nil }
             } message: { record in
@@ -484,11 +488,13 @@ struct IncomeView: View {
             }
         }
 
-        if owners.count >= 2 && perPersonGrossData.count >= 2 {
+        if perPersonGrossData.count >= 2 {
             if storeManager.isPremium {
                 Section(header: VStack(alignment: .leading, spacing: 2) {
-                    Text("Income by Person")
-                    Text("Total compensation breakdown per person")
+                    Text("Income Trend")
+                    Text(owners.count >= 2
+                         ? "Total compensation breakdown per person"
+                         : "Total compensation over time")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }) {
@@ -496,8 +502,10 @@ struct IncomeView: View {
                 }
             } else {
                 Section(header: VStack(alignment: .leading, spacing: 2) {
-                    Text("Income by Person")
-                    Text("Total compensation breakdown per person")
+                    Text("Income Trend")
+                    Text(owners.count >= 2
+                         ? "Total compensation breakdown per person"
+                         : "Total compensation over time")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }) {
@@ -560,7 +568,7 @@ struct IncomeView: View {
                         .blur(radius: 5)
                         .allowsHitTesting(false)
 
-                        PremiumBlurOverlay(label: "Unlock Income by Person")
+                        PremiumBlurOverlay(label: "Unlock Income Trend")
                     }
                     .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
                 }
@@ -909,20 +917,36 @@ struct IncomeView: View {
         Binding(get: { otherIncomeToDelete != nil }, set: { if !$0 { otherIncomeToDelete = nil } })
     }
 
-    private func updateTaxReturnAfterW2Change(year: Int) {
-        let remainingW2s = w2Records.filter { $0.year == year }
+    private func updateTaxReturnAfterW2Change(year: Int, excludingID: UUID? = nil) {
+        // Fetch directly from the model context so we get the latest state
+        // (@Query may lag behind recent deletes/edits). The excludingID param
+        // guards against the just-deleted record still appearing in results.
+        let descriptor = FetchDescriptor<W2Record>(predicate: #Predicate { $0.year == year })
+        let fetched = (try? modelContext.fetch(descriptor)) ?? []
+        let remainingW2s = fetched.filter { $0.id != excludingID }
+
         let totalGross = remainingW2s.reduce(0.0) { $0 + $1.grossIncome }
         let totalSS = remainingW2s.reduce(0.0) { $0 + $1.socialSecurityTax }
         let totalMedicare = remainingW2s.reduce(0.0) { $0 + $1.medicareTax }
         let totalFedWithheld = remainingW2s.reduce(0.0) { $0 + $1.federalWithheld }
         let totalStateWithheld = remainingW2s.reduce(0.0) { $0 + $1.stateWithheld }
 
-        if let taxReturn = taxReturns.first(where: { $0.year == year }) {
+        let trDescriptor = FetchDescriptor<TaxReturn>(predicate: #Predicate { $0.year == year })
+        let matching = (try? modelContext.fetch(trDescriptor)) ?? []
+
+        if let taxReturn = matching.first {
             taxReturn.grossIncome = totalGross
             taxReturn.socialSecurityTax = totalSS
             taxReturn.medicareTax = totalMedicare
-            taxReturn.federalTax = max(taxReturn.federalTax, totalFedWithheld) == taxReturn.federalTax ? taxReturn.federalTax : totalFedWithheld
-            taxReturn.stateTax = max(taxReturn.stateTax, totalStateWithheld) == taxReturn.stateTax ? taxReturn.stateTax : totalStateWithheld
+            // Only lower federal/state if they equal the previous W-2 total
+            // (i.e. user hadn't overridden with their own actual tax liability).
+            // Otherwise leave manual overrides alone.
+            if taxReturn.federalTax < totalFedWithheld {
+                taxReturn.federalTax = totalFedWithheld
+            }
+            if taxReturn.stateTax < totalStateWithheld {
+                taxReturn.stateTax = totalStateWithheld
+            }
         }
         try? modelContext.save()
     }
@@ -993,10 +1017,16 @@ struct PerPersonIncomeChart: View {
     }
 
     private var chartData: [ChartEntry] {
-        data.flatMap { entry in
+        // When there's a single owner, the owner's line equals the Total line.
+        // Skip the per-owner series to avoid drawing identical lines on top of
+        // each other (one legend entry for "Total" is enough).
+        let includeOwnerSeries = owners.count >= 2
+        return data.flatMap { entry in
             var entries = [ChartEntry(year: entry.year, series: "Total", value: entry.total)]
-            for ownerEntry in entry.byOwner {
-                entries.append(ChartEntry(year: entry.year, series: ownerEntry.owner, value: ownerEntry.gross))
+            if includeOwnerSeries {
+                for ownerEntry in entry.byOwner {
+                    entries.append(ChartEntry(year: entry.year, series: ownerEntry.owner, value: ownerEntry.gross))
+                }
             }
             return entries
         }
@@ -1008,6 +1038,7 @@ struct PerPersonIncomeChart: View {
     }
 
     var body: some View {
+        let showOwners = owners.count >= 2
         VStack(alignment: .leading, spacing: 8) {
             // Legend
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1016,10 +1047,12 @@ struct PerPersonIncomeChart: View {
                         RoundedRectangle(cornerRadius: 1).fill(Color.indigo).frame(width: 14, height: 3)
                         Text("Total").font(.caption2)
                     }
-                    ForEach(owners, id: \.self) { owner in
-                        HStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 1).fill(color(for: owner)).frame(width: 14, height: 3)
-                            Text(owner).font(.caption2)
+                    if showOwners {
+                        ForEach(owners, id: \.self) { owner in
+                            HStack(spacing: 4) {
+                                RoundedRectangle(cornerRadius: 1).fill(color(for: owner)).frame(width: 14, height: 3)
+                                Text(owner).font(.caption2)
+                            }
                         }
                     }
                 }
@@ -1060,13 +1093,15 @@ struct PerPersonIncomeChart: View {
                                     Text(selected.total.abbreviated)
                                         .font(.caption.weight(.semibold))
                                 }
-                                ForEach(selected.byOwner, id: \.owner) { entry in
-                                    HStack(spacing: 6) {
-                                        Circle().fill(color(for: entry.owner)).frame(width: 6, height: 6)
-                                        Text(entry.owner).font(.caption2)
-                                        Spacer()
-                                        Text(entry.gross.abbreviated)
-                                            .font(.caption.weight(.semibold))
+                                if showOwners {
+                                    ForEach(selected.byOwner, id: \.owner) { entry in
+                                        HStack(spacing: 6) {
+                                            Circle().fill(color(for: entry.owner)).frame(width: 6, height: 6)
+                                            Text(entry.owner).font(.caption2)
+                                            Spacer()
+                                            Text(entry.gross.abbreviated)
+                                                .font(.caption.weight(.semibold))
+                                        }
                                     }
                                 }
                             }

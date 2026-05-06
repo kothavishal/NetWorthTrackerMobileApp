@@ -305,26 +305,38 @@ struct W2FormView: View {
     }
 
     private func autoUpdateTaxReturn(year: Int) {
-        let allW2s = existingRecords.filter { $0.year == year }
+        // Fetch directly from the model context so we get the latest state
+        // (not the @Query snapshot, which can lag behind recent saves/edits).
+        let descriptor = FetchDescriptor<W2Record>(predicate: #Predicate { $0.year == year })
+        let allW2s = (try? modelContext.fetch(descriptor)) ?? []
         let totalGross = allW2s.reduce(0.0) { $0 + $1.grossIncome }
         let totalSS = allW2s.reduce(0.0) { $0 + $1.socialSecurityTax }
         let totalMedicare = allW2s.reduce(0.0) { $0 + $1.medicareTax }
         let totalFedWithheld = allW2s.reduce(0.0) { $0 + $1.federalWithheld }
         let totalStateWithheld = allW2s.reduce(0.0) { $0 + $1.stateWithheld }
 
-        let descriptor = FetchDescriptor<TaxReturn>(predicate: #Predicate { $0.year == year })
-        let existing = (try? modelContext.fetch(descriptor)) ?? []
+        let trDescriptor = FetchDescriptor<TaxReturn>(predicate: #Predicate { $0.year == year })
+        let existing = (try? modelContext.fetch(trDescriptor)) ?? []
 
         if let taxReturn = existing.first {
-            if taxReturn.grossIncome == 0 || abs(taxReturn.grossIncome - totalGross + (Double(grossText) ?? 0)) < 0.01 {
-                taxReturn.grossIncome = totalGross
-            }
+            // Always sync payroll taxes (user rarely edits these on the return)
             taxReturn.socialSecurityTax = totalSS
             taxReturn.medicareTax = totalMedicare
-            if taxReturn.federalTax == 0 || taxReturn.federalTax <= totalFedWithheld {
+
+            // Sync gross income always — the W-2 is the source of truth for
+            // employment income. (If the user manually overrode the TaxReturn
+            // gross with a different number, editing a W-2 will correctly
+            // push the aggregate back.)
+            taxReturn.grossIncome = totalGross
+
+            // For federal/state: only auto-raise if the current value is less
+            // than the W-2 withheld total. Never lower a larger manually-entered
+            // value — the user might have entered the actual tax liability
+            // (not withholding).
+            if taxReturn.federalTax < totalFedWithheld {
                 taxReturn.federalTax = totalFedWithheld
             }
-            if taxReturn.stateTax == 0 || taxReturn.stateTax <= totalStateWithheld {
+            if taxReturn.stateTax < totalStateWithheld {
                 taxReturn.stateTax = totalStateWithheld
             }
         } else {

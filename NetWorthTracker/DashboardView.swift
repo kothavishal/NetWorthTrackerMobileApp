@@ -29,6 +29,8 @@ struct DashboardView: View {
     @State private var showingDeleteAllConfirmation = false
     @State private var filterCategories: Set<AccountCategory> = []
     @State private var filterOwners: Set<String> = []
+    @State private var showsAllCategories = true
+    @State private var showsAllOwners = true
 
     // MARK: - Filter
 
@@ -42,27 +44,47 @@ struct DashboardView: View {
 
     private var filteredAccounts: [Account] {
         accounts.filter { account in
-            if !filterCategories.isEmpty && !filterCategories.contains(account.category) { return false }
-            if !filterOwners.isEmpty && !filterOwners.contains(where: { account.isOwnedBy($0) }) { return false }
+            if !showsAllCategories && !filterCategories.contains(account.category) { return false }
+            if !showsAllOwners && !filterOwners.contains(where: { account.isOwnedBy($0) }) { return false }
             return true
         }
     }
 
-    private var isFiltered: Bool { !filterCategories.isEmpty || !filterOwners.isEmpty }
+    private var isFiltered: Bool { !showsAllCategories || !showsAllOwners }
 
     private var filterLabel: String {
         var parts: [String] = []
-        if !filterCategories.isEmpty { parts.append(filterCategories.map(\.rawValue).sorted().joined(separator: ", ")) }
-        if !filterOwners.isEmpty { parts.append(filterOwners.sorted().joined(separator: ", ")) }
+        if !showsAllCategories, !filterCategories.isEmpty {
+            parts.append(filterCategories.map(\.rawValue).sorted().joined(separator: ", "))
+        }
+        if !showsAllOwners, !filterOwners.isEmpty {
+            parts.append(filterOwners.sorted().joined(separator: ", "))
+        }
         return parts.joined(separator: " · ")
     }
 
     private func ownerShareMultiplier(_ account: Account) -> Double {
         // When filtering by a single owner, split joint accounts
-        if filterOwners.count == 1, let owner = filterOwners.first {
+        if !showsAllOwners, filterOwners.count == 1, let owner = filterOwners.first {
             return account.ownerShare(for: owner)
         }
         return 1.0
+    }
+
+    private var selectedOwnerName: String? {
+        guard !showsAllOwners, filterOwners.count == 1 else { return nil }
+        return filterOwners.first
+    }
+
+    private func displayBalance(for account: Account) -> Double {
+        account.balance * ownerShareMultiplier(account)
+    }
+
+    private func displayOwner(for account: Account) -> String {
+        guard let selectedOwnerName, account.isOwnedBy(selectedOwnerName) else {
+            return account.ownerDisplay
+        }
+        return selectedOwnerName
     }
 
     private var totalAssets: Double {
@@ -78,34 +100,16 @@ struct DashboardView: View {
     }
 
     private var netPrincipal: Double {
-        filteredAccounts.reduce(0) { $0 + ($1.category.isAsset ? $1.principal : -$1.principal) * ownerShareMultiplier($1) }
+        filteredAccounts.reduce(0) { $0 + ($1.category.isAsset ? $1.trackedPrincipal : -$1.trackedPrincipal) * ownerShareMultiplier($1) }
     }
 
     private var netWorthHistory: [(date: Date, netWorth: Double)] {
-        let allDates = Set(filteredAccounts.flatMap { $0.snapshots.map { Calendar.current.startOfDay(for: $0.date) } })
-            .sorted()
-
-        // Pre-sort snapshots per account once (avoid re-sorting in inner loop)
-        let accountSnapshots: [(account: Account, sorted: [BalanceSnapshot], share: Double)] = filteredAccounts.map { account in
-            (account: account, sorted: account.sortedSnapshots, share: ownerShareMultiplier(account))
+        let series = filteredAccounts.map { SnapshotTimeline.sortedPoints(from: $0.snapshots) }
+        let weights = filteredAccounts.map { account in
+            (account.category.isAsset ? 1.0 : -1.0) * ownerShareMultiplier(account)
         }
-
-        return allDates.map { date in
-            let currentNetWorth = accountSnapshots.reduce(0.0) { total, entry in
-                // Binary-search-like: find last snapshot <= date using pre-sorted array
-                var lastBalance = 0.0
-                for snapshot in entry.sorted {
-                    if Calendar.current.startOfDay(for: snapshot.date) <= date {
-                        lastBalance = snapshot.balance
-                    } else {
-                        break
-                    }
-                }
-                return total + (entry.account.category.isAsset ? lastBalance : -lastBalance) * entry.share
-            }
-
-            return (date: date, netWorth: currentNetWorth)
-        }
+        let history = SnapshotTimeline.aggregateHistory(series: series, weights: weights)
+        return history.map { (date: $0.date, netWorth: $0.total) }
     }
 
     private var sortedAccounts: [Account] {
@@ -123,8 +127,10 @@ struct DashboardView: View {
                 }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             case .valueHighToLow:
-                if lhs.balance != rhs.balance {
-                    return lhs.balance > rhs.balance
+                let lhsBalance = displayBalance(for: lhs)
+                let rhsBalance = displayBalance(for: rhs)
+                if lhsBalance != rhsBalance {
+                    return lhsBalance > rhsBalance
                 }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             case .type:
@@ -187,12 +193,12 @@ struct DashboardView: View {
                         if storeManager.isPremium {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ownerChip(name: "Household", isSelected: filterOwners.isEmpty) {
-                                        filterOwners = []
+                                    ownerChip(name: "Household", isSelected: showsAllOwners) {
+                                        toggleAllOwners()
                                     }
                                     ForEach(owners, id: \.self) { ownerName in
-                                        let isSelected = filterOwners.contains(ownerName)
-                                        ownerChip(name: ownerName, isSelected: isSelected || filterOwners.isEmpty) {
+                                        let isSelected = showsAllOwners || filterOwners.contains(ownerName)
+                                        ownerChip(name: ownerName, isSelected: isSelected) {
                                             toggleOwnerFilter(ownerName)
                                         }
                                     }
@@ -219,12 +225,12 @@ struct DashboardView: View {
                         if storeManager.isPremium {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ownerChip(name: "All", isSelected: filterCategories.isEmpty) {
-                                        filterCategories = []
+                                    ownerChip(name: "All", isSelected: showsAllCategories) {
+                                        toggleAllCategories()
                                     }
                                     ForEach(categories, id: \.self) { cat in
-                                        let isSelected = filterCategories.contains(cat)
-                                        ownerChip(name: "\(cat.emoji) \(cat.rawValue)", isSelected: isSelected || filterCategories.isEmpty) {
+                                        let isSelected = showsAllCategories || filterCategories.contains(cat)
+                                        ownerChip(name: "\(cat.emoji) \(cat.rawValue)", isSelected: isSelected) {
                                             toggleCategoryFilter(cat)
                                         }
                                     }
@@ -275,7 +281,7 @@ struct DashboardView: View {
                     Text("Net Worth")
                     Spacer()
                     Menu {
-                        ForEach(ComparisonPeriod.accountComparisonCases, id: \.self) { period in
+                        ForEach(ComparisonPeriod.netWorthComparisonCases, id: \.self) { period in
                             Button {
                                 if !storeManager.isPremium && !period.isFree {
                                     showingPaywall = true
@@ -361,7 +367,9 @@ struct DashboardView: View {
                             NavigationLink(destination: AccountDetailView(account: account)) {
                                 AccountRow(
                                     account: account,
-                                    changeSummary: changeSummary(for: account)
+                                    changeSummary: changeSummary(for: account),
+                                    displayedBalance: displayBalance(for: account),
+                                    displayedOwner: displayOwner(for: account)
                                 )
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -483,6 +491,7 @@ struct DashboardView: View {
             }
             .sheet(item: $accountToEdit) { account in
                 AccountFormView(account: account)
+                    .id(account.id)
             }
             .sheet(item: $shareURL) { item in
                 ShareSheet(activityItems: [item.url])
@@ -565,29 +574,58 @@ struct DashboardView: View {
         showingTransferStatus = true
     }
 
-    private func toggleOwnerFilter(_ owner: String) {
-        if filterOwners.isEmpty {
-            // Going from "All" to specific
+    private func toggleAllOwners() {
+        if showsAllOwners {
+            showsAllOwners = false
+            filterOwners.removeAll()
+        } else {
+            showsAllOwners = true
             filterOwners = Set(owners)
+        }
+    }
+
+    private func toggleOwnerFilter(_ owner: String) {
+        if showsAllOwners {
+            showsAllOwners = false
+            filterOwners.removeAll()
         }
         if filterOwners.contains(owner) {
             filterOwners.remove(owner)
         } else {
             filterOwners.insert(owner)
         }
-        if filterOwners.count == owners.count { filterOwners = [] }
+        if filterOwners.count == owners.count {
+            showsAllOwners = true
+        } else {
+            showsAllOwners = false
+        }
+    }
+
+    private func toggleAllCategories() {
+        if showsAllCategories {
+            showsAllCategories = false
+            filterCategories.removeAll()
+        } else {
+            showsAllCategories = true
+            filterCategories = Set(categories)
+        }
     }
 
     private func toggleCategoryFilter(_ cat: AccountCategory) {
-        if filterCategories.isEmpty {
-            filterCategories = Set(categories)
+        if showsAllCategories {
+            showsAllCategories = false
+            filterCategories.removeAll()
         }
         if filterCategories.contains(cat) {
             filterCategories.remove(cat)
         } else {
             filterCategories.insert(cat)
         }
-        if filterCategories.count == categories.count { filterCategories = [] }
+        if filterCategories.count == categories.count {
+            showsAllCategories = true
+        } else {
+            showsAllCategories = false
+        }
     }
 
     private func ownerChip(name: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -636,14 +674,17 @@ struct DashboardView: View {
         let reference: Double?
         switch period {
         case .principal:
-            reference = account.principal == 0 ? nil : account.principal
+            let principal = account.trackedPrincipal * ownerShareMultiplier(account)
+            reference = principal == 0 ? nil : principal
         default:
             reference = period.referenceBalance(for: currentSnapshot, in: account.sortedSnapshots, customDate: customComparisonDate)
+                .map { $0 * ownerShareMultiplier(account) }
         }
 
         guard let reference else { return nil }
 
-        let rawDiff = currentSnapshot.balance - reference
+        let current = currentSnapshot.balance * ownerShareMultiplier(account)
+        let rawDiff = current - reference
         let isLiability = !account.category.isAsset
         let displayDiff = isLiability ? -rawDiff : rawDiff
         let percentValue = reference != 0 ? abs((rawDiff / reference) * 100) : 0
@@ -1203,7 +1244,7 @@ struct NetWorthHistorySection: View {
                     .font(.headline)
                 Spacer()
                 Menu {
-                    ForEach(ComparisonPeriod.dashboardComparisonCases, id: \.self) { period in
+                    ForEach(ComparisonPeriod.netWorthComparisonCases, id: \.self) { period in
                         Button {
                             comparisonPeriod = period
                         } label: {

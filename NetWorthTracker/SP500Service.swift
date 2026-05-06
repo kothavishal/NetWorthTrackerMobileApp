@@ -305,9 +305,11 @@ actor BenchmarkService {
             return []
         }
 
-        // Normalize contribution dates to start-of-day & sort
+        // Normalize contribution dates to start-of-day & sort.
+        // Allow negative amounts (rent-vs-buy mode): a negative contribution
+        // represents "selling" shares to cover the gap when home cost < rent.
         let sortedContribs = contributions
-            .filter { $0.amount > 0 }
+            .filter { $0.amount != 0 }
             .map { (date: calendar.startOfDay(for: $0.date), amount: $0.amount) }
             .sorted { $0.date < $1.date }
 

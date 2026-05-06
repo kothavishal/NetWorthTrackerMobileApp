@@ -16,6 +16,7 @@ struct AccountFormView: View {
     @State private var balanceText: String = ""
     @State private var principalText: String = ""
     @State private var category: AccountCategory = .cash
+    @State private var propertySubtype: PropertySubtype = .primary
     @State private var selectedDate: Date
     @State private var linkedLiabilityIds: Set<UUID> = []
 
@@ -48,14 +49,33 @@ struct AccountFormView: View {
     }
 
     private var isValid: Bool {
-        !name.trimmingCharacters(in: .whitespaces).isEmpty &&
-        Double(balanceText) != nil &&
-        Double(principalText) != nil
+        let principalOK = category.showsPrincipalField ? (Double(principalText) != nil) : true
+        return !name.trimmingCharacters(in: .whitespaces).isEmpty &&
+            Double(balanceText) != nil &&
+            principalOK
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("Category") {
+                    Picker("Type", selection: $category) {
+                        ForEach(AccountCategory.allCases, id: \.self) { cat in
+                            Text("\(cat.emoji) \(cat.rawValue)").tag(cat)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    if category == .property {
+                        Picker("Property type", selection: $propertySubtype) {
+                            ForEach(PropertySubtype.allCases) { sub in
+                                Text(sub.rawValue).tag(sub)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                }
+
                 Section("Account Details") {
                     TextField("Account name", text: $name)
 
@@ -109,21 +129,14 @@ struct AccountFormView: View {
                         TextField("Balance", text: $balanceText)
                     }
 
-                    HStack {
-                        Text("$")
-                        TextField(category.principalLabel, text: $principalText, prompt: Text(category.principalLabel))
+                    if category.showsPrincipalField {
+                        HStack {
+                            Text("$")
+                            TextField(category.principalLabel, text: $principalText, prompt: Text(category.principalLabel))
+                        }
                     }
 
                     DatePicker("Date", selection: $selectedDate, displayedComponents: .date)
-                }
-
-                Section("Category") {
-                    Picker("Type", selection: $category) {
-                        ForEach(AccountCategory.allCases, id: \.self) { cat in
-                            Text("\(cat.emoji) \(cat.rawValue)").tag(cat)
-                        }
-                    }
-                    .pickerStyle(.menu)
                 }
 
                 // Link liability for equity tracking (only for assets)
@@ -196,19 +209,19 @@ struct AccountFormView: View {
                 }
             }
             .onAppear {
-                if let account {
-                    name = account.name
-                    selectedOwners = Set(account.owners)
-                    balanceText = String(account.balance)
-                    principalText = account.principal == 0 ? "" : String(account.principal)
-                    category = account.category
-                    linkedLiabilityIds = Set(account.linkedLiabilityIdList)
-                } else {
+                applyLoadedAccountState()
+            }
+            .onChange(of: account?.id) { _, _ in
+                applyLoadedAccountState()
+            }
+            .onChange(of: category) { _, newValue in
+                if !newValue.showsPrincipalField {
                     principalText = ""
                 }
             }
             .onChange(of: balanceText) { _, newValue in
-                guard isCreating,
+                guard category.showsPrincipalField,
+                      isCreating,
                       let balance = Double(newValue),
                       principalText.isEmpty else { return }
                 principalText = String(balance)
@@ -216,14 +229,39 @@ struct AccountFormView: View {
         }
     }
 
+    /// Syncs fields from `account` when opening edit or when the presented account changes (add vs edit uses the same form).
+    private func applyLoadedAccountState() {
+        if let account {
+            name = account.name
+            selectedOwners = Set(account.owners)
+            balanceText = String(account.balance)
+            principalText = account.category.showsPrincipalField && account.principal != 0
+                ? String(account.principal)
+                : ""
+            category = account.category
+            propertySubtype = account.category == .property ? account.resolvedPropertySubtype : .primary
+            linkedLiabilityIds = Set(account.linkedLiabilityIdList)
+        } else {
+            principalText = ""
+            propertySubtype = .primary
+        }
+    }
+
     private func save() {
-        guard let balance = Double(balanceText),
-              let principal = Double(principalText) else { return }
+        guard let balance = Double(balanceText) else { return }
+        let principal: Double
+        if category.showsPrincipalField {
+            guard let p = Double(principalText) else { return }
+            principal = p
+        } else {
+            principal = 0
+        }
         if let account {
             account.name = name
             account.owner = ownerString
             account.category = category
             account.principal = principal
+            account.propertySubtypeRaw = category == .property ? propertySubtype.rawValue : ""
             account.linkedLiability = linkedLiabilityIds.first.flatMap { id in allAccounts.first(where: { $0.id == id }) }
             account.setLinkedLiabilities(Array(linkedLiabilityIds))
 
@@ -237,7 +275,8 @@ struct AccountFormView: View {
                 category: category,
                 principal: principal,
                 owner: ownerString,
-                date: selectedDate
+                date: selectedDate,
+                propertySubtypeRaw: category == .property ? propertySubtype.rawValue : ""
             )
             modelContext.insert(newAccount)
         }

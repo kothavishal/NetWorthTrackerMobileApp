@@ -7,12 +7,16 @@ struct EquityTrendView: View {
     @State private var selectedAssetIds: Set<UUID> = []
     @State private var selectedChartDate: Date?
 
+    private var accountsByID: [UUID: Account] {
+        Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+    }
+
     private var linkedAssets: [(asset: Account, liabilities: [Account])] {
         accounts.compactMap { account in
             guard account.category.isAsset else { return nil }
             let liabilityIds = account.linkedLiabilityIdList
             guard !liabilityIds.isEmpty else { return nil }
-            let liabilities = liabilityIds.compactMap { id in accounts.first(where: { $0.id == id }) }
+            let liabilities = liabilityIds.compactMap { id in accountsByID[id] }
             guard !liabilities.isEmpty else { return nil }
             return (asset: account, liabilities: liabilities)
         }
@@ -131,12 +135,16 @@ struct EquityTrendContentView: View {
     @State private var selectedPieAsset: UUID? = nil
     @State private var selectedAngle: Double? = nil
 
+    private var accountsByID: [UUID: Account] {
+        Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+    }
+
     private var linkedAssets: [(asset: Account, liabilities: [Account])] {
         accounts.compactMap { account in
             guard account.category.isAsset else { return nil }
             let liabilityIds = account.linkedLiabilityIdList
             guard !liabilityIds.isEmpty else { return nil }
-            let liabilities = liabilityIds.compactMap { id in accounts.first(where: { $0.id == id }) }
+            let liabilities = liabilityIds.compactMap { id in accountsByID[id] }
             guard !liabilities.isEmpty else { return nil }
             return (asset: account, liabilities: liabilities)
         }
@@ -161,7 +169,17 @@ struct EquityTrendContentView: View {
 
     private var equityLines: [EquityLine] {
         visibleAssets.map { pair in
-            EquityLine(id: pair.asset.id, name: pair.asset.name, history: pair.asset.equityHistory(liabilities: pair.liabilities))
+            let assetSeries = SnapshotTimeline.sortedPoints(from: pair.asset.snapshots)
+            let liabilitySeries = pair.liabilities.map { SnapshotTimeline.sortedPoints(from: $0.snapshots) }
+            let history = SnapshotTimeline.aggregateHistory(
+                series: [assetSeries] + liabilitySeries,
+                weights: [1.0] + Array(repeating: -1.0, count: liabilitySeries.count)
+            )
+            return EquityLine(
+                id: pair.asset.id,
+                name: pair.asset.name,
+                history: history.map { (date: $0.date, equity: $0.total) }
+            )
         }
     }
 
@@ -256,27 +274,19 @@ struct EquityTrendContentView: View {
                 }
             } else {
                 Section {
-                    NavigationLink {
-                        EquityTotalHistoryView(linkedAssets: visibleAssets)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "house.fill")
-                                .font(.system(size: 24))
-                                .foregroundStyle(.green)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(equityLabel)
-                                    .font(.caption).foregroundStyle(.secondary)
-                                Text(totalEquity.formatted(.currency(code: "USD")))
-                                    .font(.system(size: 28, weight: .bold, design: .rounded))
-                                    .foregroundStyle(totalEquity >= 0 ? Color.green : Color.red)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                    HStack(spacing: 8) {
+                        Image(systemName: "house.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(equityLabel)
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(totalEquity.formatted(.currency(code: "USD")))
+                                .font(.system(size: 28, weight: .bold, design: .rounded))
+                                .foregroundStyle(totalEquity >= 0 ? Color.green : Color.red)
                         }
+                        Spacer()
                     }
-                    .buttonStyle(.plain)
                     .padding(.vertical, 4)
 
                     if linkedAssets.count >= 2 {
@@ -490,9 +500,6 @@ struct EquityTrendContentView: View {
                                     .font(.subheadline)
                                     .fontWeight(.bold)
                                     .foregroundStyle(totalEquity >= 0 ? Color.green : Color.red)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
                             }
                             .contentShape(Rectangle())
                         }
@@ -543,38 +550,15 @@ struct EquityTotalHistoryView: View {
     }
 
     private var equityHistory: [(date: Date, total: Double)] {
-        let allDates = Set(
-            linkedAssets.flatMap { pair in
-                pair.asset.snapshots.map { Calendar.current.startOfDay(for: $0.date) } +
-                pair.liabilities.flatMap { $0.snapshots.map { Calendar.current.startOfDay(for: $0.date) } }
-            }
-        ).sorted()
-
-        let assetData = linkedAssets.map { pair in
-            (assetSorted: pair.asset.sortedSnapshots,
-             liabSorted: pair.liabilities.map { $0.sortedSnapshots })
+        let series = linkedAssets.flatMap { pair in
+            [SnapshotTimeline.sortedPoints(from: pair.asset.snapshots)] +
+            pair.liabilities.map { SnapshotTimeline.sortedPoints(from: $0.snapshots) }
         }
-
-        return allDates.map { date in
-            let total = assetData.reduce(0.0) { sum, data in
-                var assetBal = 0.0
-                for s in data.assetSorted {
-                    if Calendar.current.startOfDay(for: s.date) <= date { assetBal = s.balance }
-                    else { break }
-                }
-                var liabBal = 0.0
-                for sorted in data.liabSorted {
-                    var bal = 0.0
-                    for s in sorted {
-                        if Calendar.current.startOfDay(for: s.date) <= date { bal = s.balance }
-                        else { break }
-                    }
-                    liabBal += bal
-                }
-                return sum + (assetBal - liabBal)
-            }
-            return (date: date, total: total)
+        let weights = linkedAssets.flatMap { pair in
+            [1.0] + Array(repeating: -1.0, count: pair.liabilities.count)
         }
+        let history = SnapshotTimeline.aggregateHistory(series: series, weights: weights)
+        return history.map { (date: $0.date, total: $0.total) }
     }
 
     private func historyChange(for entry: (date: Date, total: Double)) -> (label: String, positive: Bool)? {
@@ -588,7 +572,7 @@ struct EquityTotalHistoryView: View {
         case .initialValue:
             reference = idx > 0 ? equityHistory.first?.total : nil
         case .principal:
-            let p = linkedAssets.reduce(0.0) { $0 + ($1.asset.principal - $1.liabilities.reduce(0.0) { $0 + $1.principal }) }
+            let p = linkedAssets.reduce(0.0) { $0 + ($1.asset.trackedPrincipal - $1.liabilities.reduce(0.0) { $0 + $1.trackedPrincipal }) }
             reference = p == 0 ? nil : p
         case .lastMonth:
             let refDate = Calendar.current.date(byAdding: .month, value: -1, to: entry.date)!
@@ -800,11 +784,7 @@ struct EquityDetailView: View {
     @State private var comparisonPeriod: ComparisonPeriod = .previousEntry
     @State private var customComparisonDate: Date = Calendar.current.date(byAdding: .year, value: -1, to: Date()) ?? Date()
     @State private var timePeriod: ChartTimePeriod = .all
-    @State private var selectedBenchmarks: Set<Benchmark> = []
-    @State private var benchmarkDataMap: [Benchmark: [(date: Date, value: Double)]] = [:]
-    @State private var benchmarkLoading = false
-    @State private var benchmarkError: String? = nil
-    @State private var showingPaywall = false
+
     @EnvironmentObject var storeManager: StoreManager
 
     private var equityHistory: [(date: Date, equity: Double)] { cachedHistory }
@@ -870,283 +850,10 @@ struct EquityDetailView: View {
         return equityHistory.first(where: { $0.date == nearest })
     }
 
-    // MARK: - Benchmark Comparison
-
-    private let benchmarkPalette: [Color] = [
-        .indigo, .orange, .pink, .teal, .purple, .cyan, .mint, .brown, .yellow, .red
-    ]
-
-    private func benchmarkColor(for benchmark: Benchmark) -> Color {
-        let sorted = selectedBenchmarks.sorted { $0.rawValue < $1.rawValue }
-        guard let idx = sorted.firstIndex(of: benchmark) else { return .gray }
-        return benchmarkPalette[idx % benchmarkPalette.count]
-    }
-
-    private var showBenchmark: Bool { !selectedBenchmarks.isEmpty }
-
-    /// Starting equity for the visible period — used as the hypothetical investment amount
-    private var startingEquity: Double {
-        filteredEquityHistory.first?.equity ?? 0
-    }
-
-    /// Legend subtitle explaining what the benchmark line represents
-    private var benchmarkLegendText: String {
-        if supportsCashFlowBenchmark {
-            let label = asset.category.principalLabel.lowercased()
-            let hasTax = asset.snapshots.contains { $0.propertyTax > 0 }
-            let suffix = hasTax ? " + taxes" : ""
-            return "If \(label) + all payments\(suffix) went into each instead"
-        } else {
-            let amount = startingEquity.formatted(.currency(code: "USD"))
-            return "If you invested \(amount) in each"
-        }
-    }
-
-    private var allBenchmarkDollarValues: [Double] {
-        benchmarkDataMap.values.flatMap { $0.map(\.value) }
-    }
-
-    private var comparisonMin: Double {
-        let eqVals = filteredEquityHistory.map(\.equity)
-        let all = eqVals + allBenchmarkDollarValues
-        let lo = all.min() ?? 0
-        let hi = all.max() ?? 0
-        if lo == hi { return lo - 100 }
-        return lo - (hi - lo) * 0.05
-    }
-
-    private var comparisonMax: Double {
-        let eqVals = filteredEquityHistory.map(\.equity)
-        let all = eqVals + allBenchmarkDollarValues
-        let lo = all.min() ?? 0
-        let hi = all.max() ?? 0
-        if lo == hi { return hi + 100 }
-        return hi + (hi - lo) * 0.05
-    }
-
-    private func loadBenchmarkData() {
-        guard let startDate = filteredEquityHistory.first?.date,
-              let endDate = filteredEquityHistory.last?.date else { return }
-        let benchmarks = selectedBenchmarks
-        let useCashFlow = supportsCashFlowBenchmark
-        let initial = useCashFlow ? asset.principal : startingEquity
-        let contribs = useCashFlow ? cashFlowContributions : []
-        guard !benchmarks.isEmpty else {
-            benchmarkDataMap = [:]
-            return
-        }
-        // Need at least some investable amount
-        let totalInvested = initial + contribs.reduce(0) { $0 + $1.amount }
-        guard totalInvested > 0 else {
-            benchmarkDataMap = [:]
-            return
-        }
-        benchmarkLoading = true
-        benchmarkError = nil
-        Task {
-            var newMap: [Benchmark: [(date: Date, value: Double)]] = [:]
-            var firstError: String? = nil
-            for benchmark in benchmarks {
-                do {
-                    let data: [(date: Date, value: Double)]
-                    if useCashFlow {
-                        data = try await BenchmarkService.shared.growthValuesWithContributions(
-                            for: benchmark,
-                            initialAmount: initial,
-                            contributions: contribs,
-                            from: startDate,
-                            to: endDate
-                        )
-                    } else {
-                        data = try await BenchmarkService.shared.growthValues(
-                            for: benchmark,
-                            startingAmount: initial,
-                            from: startDate,
-                            to: endDate
-                        )
-                    }
-                    newMap[benchmark] = data
-                } catch {
-                    if firstError == nil { firstError = "\(benchmark.displayName): \(error.localizedDescription)" }
-                }
-            }
-            await MainActor.run {
-                benchmarkDataMap = newMap
-                benchmarkError = firstError
-                benchmarkLoading = false
-            }
-        }
-    }
-
-    /// Whether this equity view should model a cash-flow benchmark
-    /// (down payment + monthly payments + property taxes) rather than a
-    /// flat starting amount.
-    private var supportsCashFlowBenchmark: Bool {
-        asset.principal > 0 && !cashFlowContributions.isEmpty
-    }
-
-    /// Contribution stream representing the full cash outlay of ownership:
-    /// - Monthly payments (+ extra principal) from linked liabilities
-    /// - Property taxes recorded on the asset's own snapshots
-    ///
-    /// Falls back to deriving payment from mortgage balance decreases
-    /// when the user hasn't entered payment values explicitly.
-    private var cashFlowContributions: [(date: Date, amount: Double)] {
-        guard let startDate = filteredEquityHistory.first?.date,
-              let endDate = filteredEquityHistory.last?.date else { return [] }
-
-        var all: [(date: Date, amount: Double)] = []
-
-        // Mortgage / loan payments (+ extra principal) from linked liabilities
-        for liability in liabilities {
-            let sorted = liability.sortedSnapshots
-            guard sorted.count >= 2 else { continue }
-
-            let hasExplicit = sorted.contains { $0.payment > 0 || $0.extraPrincipal > 0 }
-
-            if hasExplicit {
-                for s in sorted where (s.payment > 0 || s.extraPrincipal > 0) &&
-                                      s.date >= startDate &&
-                                      s.date <= endDate {
-                    all.append((date: s.date, amount: s.payment + s.extraPrincipal))
-                }
-            } else {
-                for i in 1..<sorted.count {
-                    let prev = sorted[i - 1]
-                    let curr = sorted[i]
-                    let paydown = prev.balance - curr.balance
-                    if paydown > 0, curr.date >= startDate, curr.date <= endDate {
-                        all.append((date: curr.date, amount: paydown))
-                    }
-                }
-            }
-        }
-
-        // Property taxes from the asset's own snapshots
-        for s in asset.sortedSnapshots where s.propertyTax > 0 &&
-                                             s.date >= startDate &&
-                                             s.date <= endDate {
-            all.append((date: s.date, amount: s.propertyTax))
-        }
-
-        return all.sorted { $0.date < $1.date }
-    }
-
-    private func toggleBenchmark(_ benchmark: Benchmark) {
-        if selectedBenchmarks.contains(benchmark) {
-            selectedBenchmarks.remove(benchmark)
-            benchmarkDataMap.removeValue(forKey: benchmark)
-        } else {
-            selectedBenchmarks.insert(benchmark)
-            loadBenchmarkData()
-        }
-    }
-
-    // MARK: - Investment Summary
-
-    /// Short label for the asset's equity row in the summary card.
-    /// Uses the asset's own name so the row reflects what was invested in.
-    private var equityLabelForSummary: String {
-        asset.name
-    }
-
-    /// Total cash outlay: down payment + all payments + extra principal + property taxes.
-    /// Only meaningful when we can model the cash flow (property / vehicle equity).
-    private var totalCashInvested: Double {
-        guard supportsCashFlowBenchmark else { return 0 }
-        return asset.principal + cashFlowContributions.reduce(0) { $0 + $1.amount }
-    }
-
-    /// Current-equity growth vs total cash invested
-    private var equityGrowthVsInvested: (label: String, positive: Bool)? {
-        guard totalCashInvested > 0 else { return nil }
-        let diff = currentEquity - totalCashInvested
-        let pct = (diff / totalCashInvested) * 100
-        let sign = diff >= 0 ? "+" : ""
-        return (
-            label: "\(sign)\(diff.formatted(.currency(code: "USD"))) (\(sign)\(String(format: "%.1f", pct))%)",
-            positive: diff >= 0
-        )
-    }
-
-    /// Total-contributed-relative benchmark summary
-    private func benchmarkSummary(for benchmark: Benchmark) -> (current: Double, label: String, positive: Bool)? {
-        guard let data = benchmarkDataMap[benchmark],
-              let last = data.last,
-              totalCashInvested > 0 else { return nil }
-        let diff = last.value - totalCashInvested
-        let pct = (diff / totalCashInvested) * 100
-        let sign = diff >= 0 ? "+" : ""
-        return (
-            current: last.value,
-            label: "\(sign)\(diff.formatted(.currency(code: "USD"))) (\(sign)\(String(format: "%.1f", pct))%)",
-            positive: diff >= 0
-        )
-    }
-
-    @ViewBuilder
-    private func investmentRow(
-        swatch: AnyView,
-        label: String,
-        invested: Double,
-        currentValue: Double?,
-        change: (label: String, positive: Bool)?,
-        loading: Bool = false
-    ) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            // Column 1: Asset (swatch + name) — flexes
-            HStack(spacing: 6) {
-                swatch
-                Text(label)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            // Column 2: Invested — fixed width
-            Text(invested.abbreviated)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .trailing)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-
-            // Column 3: Value — fixed width
-            if loading {
-                Text("…")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(width: 64, alignment: .trailing)
-            } else if let currentValue {
-                Text(currentValue.abbreviated)
-                    .font(.caption.weight(.bold))
-                    .frame(width: 64, alignment: .trailing)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            } else {
-                Text("—")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(width: 64, alignment: .trailing)
-            }
-
-            // Column 4: Change — wider fixed width so "+$145K (+51.8%)" fits
-            if loading {
-                Text("—")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(width: 120, alignment: .center)
-            } else if let change {
-                Text(change.label)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(change.positive ? Color.green : Color.red)
-                    .frame(width: 120, alignment: .center)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            } else {
-                Text("—")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(width: 120, alignment: .center)
-            }
-        }
+    /// Whether the rent-vs-buy comparison model applies to this asset.
+    /// Only for homes — cars/retirement/etc. don't have a rent alternative.
+    private var usesRentAlternative: Bool {
+        asset.category == .property || asset.category == .realEstate
     }
 
     var body: some View {
@@ -1183,126 +890,39 @@ struct EquityDetailView: View {
                 .padding(.vertical, 12)
             }
 
-            // Investment Summary — total invested vs current value for
-            // each line (equity + selected benchmarks), in a row-per-line layout
-            if supportsCashFlowBenchmark, totalCashInvested > 0 {
+            // Property vs Market analysis entry point — only for homes
+            if usesRentAlternative {
                 Section {
-                    VStack(spacing: 0) {
-                        Divider()
-
-                        VStack(spacing: 10) {
-                            // Column headers — Asset | Invested | Value | Change
-                            // Asset/Invested/Value are sized to fit their short text;
-                            // Change takes the remaining space so "+$145K (+51.8%)" fits.
-                            HStack(spacing: 8) {
-                                Text("Asset")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Text("Invested")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                    .frame(width: 64, alignment: .trailing)
-                                Text("Value")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                    .frame(width: 64, alignment: .trailing)
-                                Text("Change")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                    .frame(width: 120, alignment: .center)
+                    NavigationLink {
+                        RentVsBuyInsightsView(asset: asset, liabilities: liabilities)
+                            .environmentObject(storeManager)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "chart.line.uptrend.xyaxis")
+                                .font(.title3)
+                                .foregroundStyle(.indigo)
+                                .frame(width: 32)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Property vs Market Analysis")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Compare this home's performance against investing in the market")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             }
-
-                            // Equity row
-                            investmentRow(
-                                swatch: AnyView(Circle().fill(equityTrendColor).frame(width: 8, height: 8)),
-                                label: equityLabelForSummary,
-                                invested: totalCashInvested,
-                                currentValue: currentEquity,
-                                change: equityGrowthVsInvested
-                            )
-
-                            // Benchmark rows (when comparing)
-                            if showBenchmark {
-                                ForEach(selectedBenchmarks.sorted { $0.rawValue < $1.rawValue }) { benchmark in
-                                    let summary = benchmarkSummary(for: benchmark)
-                                    investmentRow(
-                                        swatch: AnyView(
-                                            RoundedRectangle(cornerRadius: 1.5)
-                                                .fill(benchmarkColor(for: benchmark))
-                                                .frame(width: 14, height: 3)
-                                        ),
-                                        label: benchmark.displayName,
-                                        invested: totalCashInvested,
-                                        currentValue: summary?.current,
-                                        change: summary.map { (label: $0.label, positive: $0.positive) },
-                                        loading: benchmarkLoading && summary == nil
-                                    )
-                                }
-                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
-                        .padding(.vertical, 10)
-
-                        Divider()
                     }
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .padding(.horizontal, 16)
+                    .buttonStyle(.plain)
                 }
             }
 
             // Chart
             if equityHistory.count >= 2 {
-                Section(header: HStack {
-                    Text(showBenchmark ? "Growth Comparison" : "Equity Trend")
-                        .lineLimit(1)
-                    Spacer()
-                    Menu {
-                        if showBenchmark {
-                            Button {
-                                selectedBenchmarks = []
-                                benchmarkDataMap = [:]
-                            } label: {
-                                Label("Clear All", systemImage: "xmark.circle")
-                            }
-                            Divider()
-                        }
-                        ForEach(BenchmarkCategory.allCases, id: \.self) { category in
-                            Section(category.rawValue) {
-                                ForEach(category.benchmarks) { benchmark in
-                                    Button {
-                                        if storeManager.isPremium || benchmark.isFree {
-                                            toggleBenchmark(benchmark)
-                                        } else {
-                                            showingPaywall = true
-                                        }
-                                    } label: {
-                                        HStack {
-                                            Text(benchmark.displayName)
-                                            Spacer()
-                                            if selectedBenchmarks.contains(benchmark) {
-                                                Image(systemName: "checkmark")
-                                            } else if !storeManager.isPremium && !benchmark.isFree {
-                                                Image(systemName: "lock.fill")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: showBenchmark ? "chart.line.uptrend.xyaxis.circle.fill" : "chart.line.uptrend.xyaxis.circle")
-                                .font(.caption)
-                            Text(showBenchmark ? "\(selectedBenchmarks.count) selected" : "Compare")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(showBenchmark ? Color.white : Color.indigo)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(showBenchmark ? Color.indigo : Color.indigo.opacity(0.1))
-                        .clipShape(Capsule())
-                    }
-                }) {
+                Section(header: Text("Equity Trend")) {
                     ChartTimePeriodPicker(selected: $timePeriod)
                     if let change = equityChange {
                         Text(change.label)
@@ -1311,9 +931,6 @@ struct EquityDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     equityChart
-                }
-                .onChange(of: timePeriod) { _, _ in
-                    if showBenchmark { loadBenchmarkData() }
                 }
             }
 
@@ -1385,9 +1002,6 @@ struct EquityDetailView: View {
                 cachedHistory = asset.equityHistory(liabilities: liabilities)
             }
         }
-        .sheet(isPresented: $showingPaywall) {
-            PaywallView()
-        }
     }
 
     private func equityRowChange(for entry: (date: Date, equity: Double)) -> (label: String, positive: Bool)? {
@@ -1401,7 +1015,7 @@ struct EquityDetailView: View {
         case .initialValue:
             reference = idx > 0 ? cachedHistory.first?.equity : nil
         case .principal:
-            let principal = asset.principal - liabilities.reduce(0.0) { $0 + $1.principal }
+            let principal = asset.trackedPrincipal - liabilities.reduce(0.0) { $0 + $1.trackedPrincipal }
             reference = principal == 0 ? nil : principal
         case .lastMonth:
             let refDate = Calendar.current.date(byAdding: .month, value: -1, to: entry.date)!
@@ -1428,99 +1042,25 @@ struct EquityDetailView: View {
 
     @ViewBuilder
     private var equityChart: some View {
-        if showBenchmark {
-            if benchmarkLoading {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text("Loading benchmark data…").font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity).frame(height: 220)
-            } else if benchmarkDataMap.isEmpty, let error = benchmarkError {
-                VStack(spacing: 8) {
-                    Image(systemName: "wifi.exclamationmark").font(.title2).foregroundStyle(.secondary)
-                    Text(error).font(.caption).foregroundStyle(.secondary)
-                    Button("Retry") { loadBenchmarkData() }.font(.caption)
-                }
-                .frame(maxWidth: .infinity).frame(height: 220)
-            } else {
-                // Legend
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        HStack(spacing: 4) {
-                            Circle().fill(equityTrendColor).frame(width: 8, height: 8)
-                            Text("Equity").font(.caption2)
-                        }
-                        ForEach(selectedBenchmarks.sorted { $0.rawValue < $1.rawValue }) { benchmark in
-                            HStack(spacing: 4) {
-                                RoundedRectangle(cornerRadius: 1).fill(benchmarkColor(for: benchmark)).frame(width: 12, height: 3)
-                                Text(benchmark.displayName).font(.caption2)
-                            }
-                        }
+        Chart(filteredEquityHistory, id: \.date) { entry in
+            LineMark(x: .value("Date", entry.date), y: .value("Equity", entry.equity)).foregroundStyle(equityTrendColor).interpolationMethod(.catmullRom)
+            AreaMark(x: .value("Date", entry.date), yStart: .value("Min", minEquity), yEnd: .value("Equity", entry.equity))
+                .foregroundStyle(LinearGradient(colors: [equityTrendColor.opacity(0.25), equityTrendColor.opacity(0.01)], startPoint: .top, endPoint: .bottom)).interpolationMethod(.catmullRom)
+            PointMark(x: .value("Date", entry.date), y: .value("Equity", entry.equity)).foregroundStyle(equityTrendColor).symbolSize(30)
+            if let sel = selectedEquityEntry, sel.date == entry.date {
+                RuleMark(x: .value("Date", entry.date)).foregroundStyle(Color.secondary.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    .annotation(position: .top, overflowResolution: .init(x: .fit, y: .fit)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.date.formatted(date: .abbreviated, time: .omitted)).font(.caption2).foregroundStyle(.secondary)
+                            Text(entry.equity.formatted(.currency(code: "USD"))).font(.caption.weight(.semibold))
+                        }.padding(8).background(Color(.systemBackground)).overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.2), lineWidth: 1)).clipShape(RoundedRectangle(cornerRadius: 10))
                     }
-                }
-
-                Text(benchmarkLegendText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Chart {
-                    ForEach(filteredEquityHistory, id: \.date) { entry in
-                        LineMark(
-                            x: .value("Date", entry.date),
-                            y: .value("Value", entry.equity),
-                            series: .value("Series", "Equity")
-                        )
-                        .foregroundStyle(equityTrendColor)
-                        .interpolationMethod(.catmullRom)
-                        .lineStyle(StrokeStyle(lineWidth: 2))
-
-                        PointMark(x: .value("Date", entry.date), y: .value("Value", entry.equity))
-                            .foregroundStyle(equityTrendColor)
-                            .symbolSize(20)
-                    }
-
-                    ForEach(selectedBenchmarks.sorted { $0.rawValue < $1.rawValue }) { benchmark in
-                        if let data = benchmarkDataMap[benchmark] {
-                            ForEach(data, id: \.date) { entry in
-                                LineMark(
-                                    x: .value("Date", entry.date),
-                                    y: .value("Value", entry.value),
-                                    series: .value("Series", benchmark.rawValue)
-                                )
-                                .foregroundStyle(benchmarkColor(for: benchmark))
-                                .interpolationMethod(.catmullRom)
-                                .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [6, 3]))
-                            }
-                        }
-                    }
-                }
-                .chartYAxis { AxisMarks(position: .leading) { v in AxisValueLabel { if let d = v.as(Double.self) { Text(d.abbreviated).font(.caption2) } }; AxisGridLine() } }
-                .chartXAxis { AxisMarks { v in AxisValueLabel { if let d = v.as(Date.self) { Text(d.formatted(.dateTime.month(.abbreviated).year(.twoDigits))).font(.caption2) } }; AxisGridLine() } }
-                .chartYScale(domain: comparisonMin...comparisonMax)
-                .frame(height: 220)
-                .padding(.vertical, 8)
             }
-        } else {
-            Chart(filteredEquityHistory, id: \.date) { entry in
-                LineMark(x: .value("Date", entry.date), y: .value("Equity", entry.equity)).foregroundStyle(equityTrendColor).interpolationMethod(.catmullRom)
-                AreaMark(x: .value("Date", entry.date), yStart: .value("Min", minEquity), yEnd: .value("Equity", entry.equity))
-                    .foregroundStyle(LinearGradient(colors: [equityTrendColor.opacity(0.25), equityTrendColor.opacity(0.01)], startPoint: .top, endPoint: .bottom)).interpolationMethod(.catmullRom)
-                PointMark(x: .value("Date", entry.date), y: .value("Equity", entry.equity)).foregroundStyle(equityTrendColor).symbolSize(30)
-                if let sel = selectedEquityEntry, sel.date == entry.date {
-                    RuleMark(x: .value("Date", entry.date)).foregroundStyle(Color.secondary.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                        .annotation(position: .top, overflowResolution: .init(x: .fit, y: .fit)) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.date.formatted(date: .abbreviated, time: .omitted)).font(.caption2).foregroundStyle(.secondary)
-                                Text(entry.equity.formatted(.currency(code: "USD"))).font(.caption.weight(.semibold))
-                            }.padding(8).background(Color(.systemBackground)).overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.2), lineWidth: 1)).clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                }
-            }
-            .chartYAxis { AxisMarks(position: .leading) { v in AxisValueLabel { if let d = v.as(Double.self) { Text(d.abbreviated).font(.caption2) } }; AxisGridLine() } }
-            .chartXAxis { AxisMarks { v in AxisValueLabel { if let d = v.as(Date.self) { Text(d.formatted(.dateTime.month(.abbreviated).year(.twoDigits))).font(.caption2) } }; AxisGridLine() } }
-            .chartYScale(domain: minEquity...maxEquity)
-            .frame(height: 220).padding(.vertical, 8)
-            .chartOverlay { proxy in GeometryReader { geo in Rectangle().fill(Color.clear).contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { v in guard let pf = proxy.plotFrame else { return }; let f = geo[pf]; let x = v.location.x - f.origin.x; guard x >= 0, x <= proxy.plotSize.width, let d: Date = proxy.value(atX: x) else { return }; selectedChartDate = d }.onEnded { _ in selectedChartDate = nil }) } }
         }
+        .chartYAxis { AxisMarks(position: .leading) { v in AxisValueLabel { if let d = v.as(Double.self) { Text(d.abbreviated).font(.caption2) } }; AxisGridLine() } }
+        .chartXAxis { AxisMarks { v in AxisValueLabel { if let d = v.as(Date.self) { Text(d.formatted(.dateTime.month(.abbreviated).year(.twoDigits))).font(.caption2) } }; AxisGridLine() } }
+        .chartYScale(domain: minEquity...maxEquity)
+        .frame(height: 220).padding(.vertical, 8)
+        .chartOverlay { proxy in GeometryReader { geo in Rectangle().fill(Color.clear).contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { v in guard let pf = proxy.plotFrame else { return }; let f = geo[pf]; let x = v.location.x - f.origin.x; guard x >= 0, x <= proxy.plotSize.width, let d: Date = proxy.value(atX: x) else { return }; selectedChartDate = d }.onEnded { _ in selectedChartDate = nil }) } }
     }
 }

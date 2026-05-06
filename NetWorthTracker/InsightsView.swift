@@ -19,7 +19,6 @@ struct InsightsView: View {
     enum InsightTab: String, CaseIterable {
         case assets = "Assets"
         case liabilities = "Liabilities"
-        case equity = "Equity"
     }
 
     private var allOwners: [String] {
@@ -27,7 +26,7 @@ struct InsightsView: View {
     }
 
     private var visibleOwners: [String] {
-        if selectedOwners.isEmpty { return allOwners }
+        if selectedOwners.isEmpty { return [] }
         return allOwners.filter { selectedOwners.contains($0) }
     }
 
@@ -37,7 +36,7 @@ struct InsightsView: View {
 
     /// Accounts filtered by both tab (asset/liability) and selected categories
     private var categoryFilteredAccounts: [Account] {
-        if selectedCategories.isEmpty { return filteredAccounts }
+        if selectedCategories.isEmpty { return [] }
         return filteredAccounts.filter { selectedCategories.contains($0.category) }
     }
 
@@ -46,71 +45,45 @@ struct InsightsView: View {
     }
 
     private var visibleCategories: [AccountCategory] {
-        if selectedCategories.isEmpty {
-            return categoriesWithHistory
-        }
+        if selectedCategories.isEmpty { return [] }
         return categoriesWithHistory.filter { selectedCategories.contains($0) }
     }
 
     var body: some View {
         NavigationStack {
-            if insightMode == .byCategory && selectedTab == .equity {
-                // Equity uses List layout, shown directly
-                VStack(spacing: 0) {
-                    VStack(spacing: 8) {
-                        Picker("Mode", selection: $insightMode) {
-                            ForEach(InsightMode.allCases, id: \.self) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal)
-
-                        Picker("View", selection: $selectedTab) {
-                            ForEach(InsightTab.allCases, id: \.self) { tab in
-                                Text(tab.rawValue).tag(tab)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal)
-                    }
-                    .padding(.top, 4)
-                    .padding(.bottom, 4)
-
-                    EquityTrendContentView()
-                }
-                .navigationTitle("Breakdown")
-                .background(Color(.systemBackground))
-            } else {
-                ScrollView {
-                    VStack(spacing: 8) {
-                        Picker("Mode", selection: $insightMode) {
-                            ForEach(InsightMode.allCases, id: \.self) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal)
-
-                        if insightMode == .byCategory {
-                            categoryInsightsView
-                        } else {
-                            ownerInsightsView
+            ScrollView {
+                VStack(spacing: 8) {
+                    Picker("Mode", selection: $insightMode) {
+                        ForEach(InsightMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
                         }
                     }
-                    .padding(.top, 4)
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+
+                    if insightMode == .byCategory {
+                        categoryInsightsView
+                    } else {
+                        ownerInsightsView
+                    }
                 }
-                .navigationTitle("Breakdown")
-                .background(Color(.systemBackground))
+                .padding(.top, 4)
             }
+            .navigationTitle("Breakdown")
+            .background(Color(.systemBackground))
         }
         .onChange(of: selectedTab) { _, _ in
-            selectedCategories = []
+            selectedCategories = Set(categoriesWithHistory)
             chartPage = 0
+        }
+        .onAppear {
+            if selectedCategories.isEmpty {
+                selectedCategories = Set(categoriesWithHistory)
+            }
         }
         .onChange(of: insightMode) { _, _ in
             chartPage = 0
-            selectedOwners = []
+            selectedOwners = Set(allOwners)
         }
     }
 
@@ -161,9 +134,6 @@ struct InsightsView: View {
                             .foregroundStyle(selectedTab == .assets ? Color.green : Color.red)
                     }
                     Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
                 }
             }
             .padding(.horizontal)
@@ -256,9 +226,7 @@ struct InsightsView: View {
         let allCategories = Set(accounts.map { $0.category })
         return allCategories.filter { category in
             let categoryAccounts = accounts.filter { $0.category == category }
-            let allDates = Set(categoryAccounts.flatMap { $0.snapshots.map {
-                Calendar.current.startOfDay(for: $0.date)
-            }})
+            let allDates = Set(categoryAccounts.flatMap { SnapshotTimeline.sortedPoints(from: $0.snapshots).map(\.date) })
             return allDates.count >= 2
         }.sorted { $0.rawValue < $1.rawValue }
     }
@@ -271,7 +239,7 @@ struct CategoryFilterSection: View {
     @Binding var selectedCategories: Set<AccountCategory>
 
     private var allSelected: Bool {
-        selectedCategories.isEmpty || selectedCategories.count == categories.count
+        !categories.isEmpty && selectedCategories.count == categories.count
     }
 
     var body: some View {
@@ -281,13 +249,13 @@ struct CategoryFilterSection: View {
                     title: "All",
                     isSelected: allSelected
                 ) {
-                    selectedCategories = Set(categories)
+                    selectedCategories = allSelected ? [] : Set(categories)
                     }
 
                     ForEach(categories, id: \.self) { category in
                         filterChip(
                             title: "\(category.emoji) \(category.rawValue)",
-                            isSelected: selectedCategories.contains(category) || allSelected
+                            isSelected: selectedCategories.contains(category)
                         ) {
                             toggle(category)
                         }
@@ -355,25 +323,12 @@ struct AllCategoriesTrendChart: View {
     /// History for a given category: sum of all accounts in that category per date
     private func history(for category: AccountCategory) -> [(date: Date, balance: Double)] {
         let categoryAccounts = accounts.filter { $0.category == category }
-        let allDates = Set(categoryAccounts.flatMap { $0.snapshots.map {
-            Calendar.current.startOfDay(for: $0.date)
-        }}).sorted()
-
-        // Pre-sort snapshots once per account
-        let sortedByAccount = categoryAccounts.map { $0.sortedSnapshots }
-
-        return allDates.map { date in
-            let total = sortedByAccount.reduce(0.0) { sum, sorted in
-                var lastBalance = 0.0
-                for snapshot in sorted {
-                    if Calendar.current.startOfDay(for: snapshot.date) <= date {
-                        lastBalance = snapshot.balance
-                    } else { break }
-                }
-                return sum + lastBalance
-            }
-            return (date: date, balance: total)
-        }
+        let series = categoryAccounts.map { SnapshotTimeline.sortedPoints(from: $0.snapshots) }
+        let history = SnapshotTimeline.aggregateHistory(
+            series: series,
+            weights: Array(repeating: 1.0, count: series.count)
+        )
+        return history.map { (date: $0.date, balance: $0.total) }
     }
 
     /// Flat data for Chart
@@ -562,8 +517,8 @@ struct CategoryPieChart: View {
         }
         let all = dict.sorted { $0.value > $1.value }
             .map { (category: $0.key, total: $0.value) }
-        // Filter if categories are selected
-        if selectedCategories.isEmpty { return all }
+        if selectedCategories.count == all.count { return all }
+        if selectedCategories.isEmpty { return [] }
         return all.filter { selectedCategories.contains($0.category) }
     }
 
@@ -705,7 +660,7 @@ struct OwnerFilterSection: View {
     @Binding var selectedOwners: Set<String>
 
     private var allSelected: Bool {
-        selectedOwners.isEmpty || selectedOwners.count == owners.count
+        !owners.isEmpty && selectedOwners.count == owners.count
     }
 
     var body: some View {
@@ -713,10 +668,10 @@ struct OwnerFilterSection: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     filterChip(title: "All", isSelected: allSelected) {
-                        selectedOwners = []
+                        selectedOwners = allSelected ? [] : Set(owners)
                     }
                     ForEach(owners, id: \.self) { owner in
-                        filterChip(title: owner, isSelected: selectedOwners.contains(owner) || allSelected) {
+                        filterChip(title: owner, isSelected: selectedOwners.contains(owner)) {
                             toggle(owner)
                         }
                     }
@@ -777,7 +732,8 @@ struct OwnerPieChart: View {
         }
         let all = dict.sorted { $0.value > $1.value }
             .map { (owner: $0.key, total: $0.value) }
-        if selectedOwners.isEmpty { return all }
+        if selectedOwners.count == all.count { return all }
+        if selectedOwners.isEmpty { return [] }
         return all.filter { selectedOwners.contains($0.owner) }
     }
 
@@ -1107,9 +1063,6 @@ struct OwnerTotalsSection: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
                         }
                         .padding()
                     }
@@ -1174,7 +1127,7 @@ struct OwnerDetailView: View {
         let ref: Double?
         switch comparisonPeriod {
         case .principal:
-            ref = account.principal == 0 ? nil : account.principal
+            ref = account.trackedPrincipal == 0 ? nil : account.trackedPrincipal
         default:
             ref = comparisonPeriod.referenceBalance(for: current, in: account.sortedSnapshots, customDate: customComparisonDate)
         }
@@ -1302,7 +1255,7 @@ struct OwnerDetailView: View {
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
                     Picker("Compare", selection: $comparisonPeriod) {
-                        ForEach(ComparisonPeriod.dashboardComparisonCases, id: \.self) { period in
+                        ForEach(ComparisonPeriod.netWorthComparisonCases, id: \.self) { period in
                             Text(period.rawValue).tag(period)
                         }
                     }
@@ -1335,7 +1288,7 @@ struct OwnerDetailView: View {
         case .initialValue:
             reference = idx > 0 ? netWorthHistory.first?.netWorth : nil
         case .principal:
-            let totalPrincipal = accounts.reduce(0.0) { $0 + ($1.category.isAsset ? $1.principal : -$1.principal) * share(for: $1) }
+            let totalPrincipal = accounts.reduce(0.0) { $0 + ($1.category.isAsset ? $1.trackedPrincipal : -$1.trackedPrincipal) * share(for: $1) }
             reference = totalPrincipal == 0 ? nil : totalPrincipal
         case .lastMonth:
             let refDate = Calendar.current.date(byAdding: .month, value: -1, to: entry.date)!
@@ -1407,7 +1360,7 @@ struct TotalHistoryView: View {
         case .initialValue:
             reference = idx > 0 ? totalHistory.first?.total : nil
         case .principal:
-            let totalPrincipal = accounts.reduce(0.0) { $0 + $1.principal }
+            let totalPrincipal = accounts.reduce(0.0) { $0 + $1.trackedPrincipal }
             reference = totalPrincipal == 0 ? nil : totalPrincipal
         case .lastMonth:
             let refDate = Calendar.current.date(byAdding: .month, value: -1, to: entry.date)!
@@ -1619,9 +1572,6 @@ struct CategoryTotalsSection: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
                         }
                         .padding()
                         .contentShape(Rectangle())
@@ -1699,6 +1649,20 @@ struct CategoryDetailView: View {
         return accounts.filter { $0.isOwnedBy(owner) }
     }
 
+    private var displayedAccounts: [Account] {
+        guard !selectedSeries.isEmpty else { return filteredAccounts }
+        return filteredAccounts.filter { selectedSeries.contains($0.name) }
+    }
+
+    private func share(for account: Account) -> Double {
+        guard let owner = selectedOwner else { return 1.0 }
+        return account.ownerShare(for: owner)
+    }
+
+    private func displayBalance(for account: Account) -> Double {
+        account.balance * share(for: account)
+    }
+
     /// Names of accounts that have 2+ snapshots (enough for a trend line)
     private var accountsWithHistory: [Account] {
         filteredAccounts.filter { $0.sortedSnapshots.count >= 2 }
@@ -1710,30 +1674,31 @@ struct CategoryDetailView: View {
     }
 
     private var categoryHistory: [(date: Date, balance: Double)] {
-        let allDates = Set(filteredAccounts.flatMap { $0.snapshots.map { Calendar.current.startOfDay(for: $0.date) } })
+        let allDates = Set(displayedAccounts.flatMap { $0.snapshots.map { Calendar.current.startOfDay(for: $0.date) } })
             .filter { timePeriod.startDate == nil || $0 >= timePeriod.startDate! }
             .sorted()
 
         // Pre-sort snapshots once per account
-        let accountSnapshots = filteredAccounts.map { ($0, $0.sortedSnapshots) }
+        let accountSnapshots = displayedAccounts.map { ($0, $0.sortedSnapshots) }
 
         return allDates.map { date in
             let total = accountSnapshots.reduce(0.0) { sum, pair in
+                let share = share(for: pair.0)
                 var lastBalance = 0.0
                 for snapshot in pair.1 {
                     if Calendar.current.startOfDay(for: snapshot.date) <= date {
                         lastBalance = snapshot.balance
                     } else { break }
                 }
-                return sum + lastBalance
+                return sum + (lastBalance * share)
             }
             return (date: date, balance: total)
         }
     }
 
     private var sortedAccounts: [Account] {
-        let metricsMap = Dictionary(uniqueKeysWithValues: filteredAccounts.map { ($0.id, sortMetric(for: $0)) })
-        return filteredAccounts.sorted { lhs, rhs in
+        let metricsMap = Dictionary(uniqueKeysWithValues: displayedAccounts.map { ($0.id, sortMetric(for: $0)) })
+        return displayedAccounts.sorted { lhs, rhs in
             let lhsMetric = metricsMap[lhs.id] ?? (changeValue: -.infinity, percentValue: -.infinity)
             let rhsMetric = metricsMap[rhs.id] ?? (changeValue: -.infinity, percentValue: -.infinity)
             switch sortOption {
@@ -1745,8 +1710,10 @@ struct CategoryDetailView: View {
                 }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             case .valueHighToLow:
-                if lhs.balance != rhs.balance {
-                    return lhs.balance > rhs.balance
+                let lhsBalance = displayBalance(for: lhs)
+                let rhsBalance = displayBalance(for: rhs)
+                if lhsBalance != rhsBalance {
+                    return lhsBalance > rhsBalance
                 }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             case .type:
@@ -1800,7 +1767,7 @@ struct CategoryDetailView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(category.rawValue)
                             .font(.headline)
-                        Text(filteredAccounts.reduce(0) { $0 + $1.balance }.formatted(.currency(code: "USD")))
+                        Text(displayedAccounts.reduce(0) { $0 + displayBalance(for: $1) }.formatted(.currency(code: "USD")))
                             .font(.system(size: 28, weight: .bold, design: .rounded))
                             .foregroundStyle(category.isAsset ? Color.green : Color.red)
                         if let change = overallCategoryChange {
@@ -1859,6 +1826,7 @@ struct CategoryDetailView: View {
                         category: category,
                         totalHistory: categoryHistory,
                         accounts: accountsWithHistory,
+                        accountShares: Dictionary(uniqueKeysWithValues: accountsWithHistory.map { ($0.id, share(for: $0)) }),
                         selectedSeries: selectedSeries
                     )
                 }
@@ -1894,7 +1862,8 @@ struct CategoryDetailView: View {
                     NavigationLink(destination: AccountDetailView(account: account)) {
                         AccountRow(
                             account: account,
-                            changeSummary: accountChangeSummary(for: account)
+                            changeSummary: accountChangeSummary(for: account),
+                            displayedBalance: displayBalance(for: account)
                         )
                     }
                 }
@@ -1937,7 +1906,7 @@ struct CategoryDetailView: View {
             Text("Category History")
             Spacer()
             Menu {
-                ForEach(ComparisonPeriod.accountComparisonCases, id: \.self) { period in
+                ForEach(category.comparisonPeriodsForAccountHistory, id: \.self) { period in
                     Button {
                         comparisonPeriod = period
                     } label: {
@@ -1977,7 +1946,7 @@ struct CategoryDetailView: View {
         let reference: Double?
         switch comparisonPeriod {
         case .principal:
-            let totalPrincipal = filteredAccounts.reduce(0.0) { $0 + $1.principal }
+            let totalPrincipal = displayedAccounts.reduce(0.0) { $0 + ($1.trackedPrincipal * share(for: $1)) }
             reference = totalPrincipal == 0 ? nil : totalPrincipal
         case .previousEntry:
             reference = idx > 0 ? categoryHistory[idx - 1].balance : nil
@@ -2025,14 +1994,17 @@ struct CategoryDetailView: View {
         let reference: Double?
         switch comparisonPeriod {
         case .principal:
-            reference = account.principal == 0 ? nil : account.principal
+            let principal = account.trackedPrincipal * share(for: account)
+            reference = principal == 0 ? nil : principal
         default:
             reference = comparisonPeriod.referenceBalance(for: currentSnapshot, in: account.sortedSnapshots, customDate: customComparisonDate)
+                .map { $0 * share(for: account) }
         }
 
         guard let reference else { return nil }
 
-        let rawDiff = currentSnapshot.balance - reference
+        let current = currentSnapshot.balance * share(for: account)
+        let rawDiff = current - reference
         let displayDiff = category.isAsset ? rawDiff : -rawDiff
         let percentValue = reference != 0 ? abs((rawDiff / reference) * 100) : 0
         let positive = category.isAsset ? rawDiff >= 0 : rawDiff <= 0
@@ -2045,6 +2017,7 @@ struct CategoryMultiSeriesChart: View {
     let category: AccountCategory
     let totalHistory: [(date: Date, balance: Double)]
     let accounts: [Account]
+    let accountShares: [UUID: Double]
     let selectedSeries: Set<String>
     @State private var selectedDate: Date?
 
@@ -2072,6 +2045,7 @@ struct CategoryMultiSeriesChart: View {
     private func accountHistory(for account: Account) -> [(date: Date, balance: Double)] {
         let allDates = Set(totalHistory.map { $0.date }).sorted()
         let sorted = account.sortedSnapshots
+        let share = accountShares[account.id] ?? 1.0
         return allDates.map { date in
             var lastBalance = 0.0
             for snapshot in sorted {
@@ -2079,7 +2053,7 @@ struct CategoryMultiSeriesChart: View {
                     lastBalance = snapshot.balance
                 } else { break }
             }
-            return (date: date, balance: lastBalance)
+            return (date: date, balance: lastBalance * share)
         }
     }
 

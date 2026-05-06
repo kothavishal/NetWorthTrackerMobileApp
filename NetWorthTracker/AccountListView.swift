@@ -13,6 +13,8 @@ enum AccountSortOption: String, CaseIterable {
 struct AccountRow: View {
     let account: Account
     let changeSummary: (label: String, positive: Bool)?
+    var displayedBalance: Double? = nil
+    var displayedOwner: String? = nil
 
     var body: some View {
         HStack {
@@ -30,7 +32,7 @@ struct AccountRow: View {
                         Text("·")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(account.ownerDisplay)
+                        Text(displayedOwner ?? account.ownerDisplay)
                             .font(.caption)
                             .foregroundStyle(account.isJoint ? .indigo : .secondary)
                     }
@@ -42,7 +44,7 @@ struct AccountRow: View {
                 }
             }
             Spacer()
-            Text(account.balance.formatted(.currency(code: "USD")))
+            Text((displayedBalance ?? account.balance).formatted(.currency(code: "USD")))
                 .font(.subheadline)
                 .fontWeight(.medium)
                 .foregroundStyle(account.category.isAsset ? Color.green : Color.red)
